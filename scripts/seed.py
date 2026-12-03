@@ -8,7 +8,7 @@ from decimal import Decimal
 from sqlalchemy import select
 
 from app.core.database import AsyncSessionFactory, engine
-from app.models.reminder import Reminder, ReminderCadence
+from app.models.reminder import Reminder, ReminderCadence, ReminderCategory
 from app.models.user import User
 from app.services.generator_service import generate_occurrences
 
@@ -50,6 +50,7 @@ SEED_REMINDERS = [
         "id": uuid.UUID("aaaa1111-1111-1111-1111-111111111111"),
         "user_id": uuid.UUID("11111111-1111-1111-1111-111111111111"),
         "title": "Apartment Rent",
+        "category": ReminderCategory.BILL.value,
         "description": "Monthly lease payment to Skyline Properties",
         "payee": "Skyline Properties LLC",
         "amount": Decimal("2450.00"),
@@ -58,6 +59,7 @@ SEED_REMINDERS = [
         "due_day": 31,
         "due_time": time(9, 0),
         "remind_days_before": 2,
+        "escalate": True,
         "timezone": "America/New_York",
         "channels": ["push", "whatsapp", "sms"],
         "start_date": date(2026, 1, 1),
@@ -66,6 +68,7 @@ SEED_REMINDERS = [
         "id": uuid.UUID("aaaa2222-2222-2222-2222-222222222222"),
         "user_id": uuid.UUID("11111111-1111-1111-1111-111111111111"),
         "title": "Fiber Internet",
+        "category": ReminderCategory.BILL.value,
         "description": "Gigabit home internet autopay check",
         "payee": "Sonic Fiber",
         "amount": Decimal("79.99"),
@@ -74,6 +77,7 @@ SEED_REMINDERS = [
         "due_day": 15,
         "due_time": time(10, 30),
         "remind_days_before": 1,
+        "escalate": True,
         "timezone": "America/New_York",
         "channels": ["push", "sms"],
         "start_date": date(2026, 1, 15),
@@ -81,23 +85,26 @@ SEED_REMINDERS = [
     {
         "id": uuid.UUID("bbbb1111-1111-1111-1111-111111111111"),
         "user_id": uuid.UUID("22222222-2222-2222-2222-222222222222"),
-        "title": "Credit Card Bill",
-        "description": "HDFC Regalia statement due",
-        "payee": "HDFC Bank",
-        "amount": Decimal("18500.00"),
+        "title": "Cook Salary",
+        "category": ReminderCategory.SALARY.value,
+        "description": "Monthly salary payout on the 1st",
+        "payee": "Ramesh Kumar",
+        "amount": Decimal("8000.00"),
         "currency": "INR",
         "cadence": ReminderCadence.MONTHLY.value,
-        "due_day": 5,
+        "due_day": 1,
         "due_time": time(9, 30),
         "remind_days_before": 3,
+        "escalate": True,
         "timezone": "Asia/Kolkata",
-        "channels": ["whatsapp", "push", "sms"],
-        "start_date": date(2026, 1, 5),
+        "channels": ["push", "whatsapp", "sms"],
+        "start_date": date(2026, 1, 1),
     },
     {
         "id": uuid.UUID("cccc1111-1111-1111-1111-111111111111"),
         "user_id": uuid.UUID("33333333-3333-3333-3333-333333333333"),
         "title": "Council Tax",
+        "category": ReminderCategory.BILL.value,
         "description": "Quarterly council tax installment",
         "payee": "Camden Council",
         "amount": Decimal("420.50"),
@@ -106,6 +113,7 @@ SEED_REMINDERS = [
         "due_day": 28,
         "due_time": time(8, 30),
         "remind_days_before": 2,
+        "escalate": True,
         "timezone": "Europe/London",
         "channels": ["push", "sms"],
         "start_date": date(2026, 1, 28),

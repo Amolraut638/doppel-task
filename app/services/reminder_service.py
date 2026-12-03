@@ -1,20 +1,24 @@
 import uuid
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.core.errors import (
     BadRequestProblem,
+    ConflictProblem,
     NotFoundProblem,
     OptimisticLockProblem,
     UnprocessableProblem,
 )
 from app.models.base import utc_now
 from app.models.occurrence import OccurrenceStatus, ReminderOccurrence
-from app.models.reminder import Reminder
+from app.models.reminder import Reminder, ReminderCategory
 from app.schemas.common import CursorPage
 from app.schemas.reminder import ReminderCreate, ReminderRead, ReminderUpdate
+from app.services.generator_service import generate_occurrences
 from app.services.pagination import decode_cursor, encode_cursor
 
 
@@ -35,7 +39,7 @@ def _parse_if_match(if_match: str | None) -> int | None:
 
 
 class ReminderService:
-    """CRUD service for reminders with soft delete, optimistic locking, and cursor pagination."""
+    """CRUD service for reminders with soft delete, optimistic locking, caps, and occurrence regeneration."""
 
     @staticmethod
     async def create_reminder(
@@ -43,9 +47,38 @@ class ReminderService:
         user_id: uuid.UUID,
         data: ReminderCreate,
     ) -> Reminder:
+        settings = get_settings()
+
+        active_count = await db.scalar(
+            select(func.count(Reminder.id)).where(
+                Reminder.user_id == user_id,
+                Reminder.deleted_at.is_(None),
+            )
+        )
+        if (active_count or 0) >= settings.max_reminders_per_user:
+            raise UnprocessableProblem(
+                f"Maximum limit of {settings.max_reminders_per_user} active reminders reached.",
+                code="reminder_limit_exceeded",
+            )
+
+        duplicate = await db.scalar(
+            select(Reminder.id).where(
+                Reminder.user_id == user_id,
+                Reminder.title == data.title,
+                Reminder.category == data.category.value,
+                Reminder.deleted_at.is_(None),
+            )
+        )
+        if duplicate is not None:
+            raise ConflictProblem(
+                f"An active reminder with title '{data.title}' in category '{data.category.value}' already exists.",
+                code="duplicate_reminder",
+            )
+
         reminder = Reminder(
             user_id=user_id,
             title=data.title,
+            category=data.category.value,
             description=data.description,
             payee=data.payee,
             amount=data.amount,
@@ -54,6 +87,7 @@ class ReminderService:
             due_day=data.due_day,
             due_time=data.due_time,
             remind_days_before=data.remind_days_before,
+            escalate=data.escalate,
             timezone=data.timezone,
             channels=[ch.value for ch in data.channels],
             start_date=data.start_date,
@@ -64,6 +98,9 @@ class ReminderService:
         db.add(reminder)
         await db.commit()
         await db.refresh(reminder)
+
+        # Materialize immediate/upcoming occurrences within the 35-day horizon
+        await generate_occurrences(db, reminder_ids=[reminder.id])
         return reminder
 
     @staticmethod
@@ -90,6 +127,7 @@ class ReminderService:
         limit: int = 20,
         cursor: str | None = None,
         is_paused: bool | None = None,
+        category: ReminderCategory | None = None,
     ) -> CursorPage[ReminderRead]:
         stmt = select(Reminder).where(
             Reminder.user_id == user_id,
@@ -97,6 +135,8 @@ class ReminderService:
         )
         if is_paused is not None:
             stmt = stmt.where(Reminder.is_paused == is_paused)
+        if category is not None:
+            stmt = stmt.where(Reminder.category == category.value)
 
         if cursor is not None:
             cursor_dt, cursor_id = decode_cursor(cursor, expected_type="datetime")
@@ -151,6 +191,8 @@ class ReminderService:
         updates = data.model_dump(exclude_unset=True, exclude={"version"})
         if "cadence" in updates and updates["cadence"] is not None:
             updates["cadence"] = updates["cadence"].value
+        if "category" in updates and updates["category"] is not None:
+            updates["category"] = updates["category"].value
         if "channels" in updates and updates["channels"] is not None:
             updates["channels"] = [ch.value for ch in updates["channels"]]
 
@@ -158,6 +200,24 @@ class ReminderService:
         effective_end = updates.get("end_date", current.end_date)
         if effective_end is not None and effective_end < effective_start:
             raise UnprocessableProblem("end_date must be on or after start_date.")
+
+        effective_title = updates.get("title", current.title)
+        effective_category = updates.get("category", current.category)
+        if effective_title != current.title or effective_category != current.category:
+            dup = await db.scalar(
+                select(Reminder.id).where(
+                    Reminder.user_id == user_id,
+                    Reminder.id != reminder_id,
+                    Reminder.title == effective_title,
+                    Reminder.category == effective_category,
+                    Reminder.deleted_at.is_(None),
+                )
+            )
+            if dup is not None:
+                raise ConflictProblem(
+                    f"An active reminder with title '{effective_title}' in category '{effective_category}' already exists.",
+                    code="duplicate_reminder",
+                )
 
         if not updates:
             if current.version != expected_version:
@@ -199,7 +259,21 @@ class ReminderService:
             )
 
         await db.commit()
-        return await ReminderService.get_reminder(db, user_id, reminder_id)
+        updated_reminder = await ReminderService.get_reminder(db, user_id, reminder_id)
+
+        # Regenerate future PENDING occurrences so rule edits take effect immediately
+        local_today = utc_now().astimezone(ZoneInfo(updated_reminder.timezone)).date()
+        await db.execute(
+            delete(ReminderOccurrence).where(
+                ReminderOccurrence.reminder_id == reminder_id,
+                ReminderOccurrence.status == OccurrenceStatus.PENDING.value,
+                ReminderOccurrence.due_date >= local_today,
+            )
+        )
+        await db.commit()
+        await generate_occurrences(db, reminder_ids=[reminder_id])
+
+        return updated_reminder
 
     @staticmethod
     async def soft_delete_reminder(

@@ -11,12 +11,16 @@ class OccurrenceRead(BaseModel):
     id: uuid.UUID
     reminder_id: uuid.UUID
     user_id: uuid.UUID
+    period: str
     due_date: date
     due_at: datetime
     scheduled_at: datetime
     amount: Decimal
     currency: str
     status: str
+    escalation_stage: str
+    overdue_nudges_sent: int
+    snooze_count: int
     snoozed_until: datetime | None
     paid_at: datetime | None
     queued_at: datetime | None

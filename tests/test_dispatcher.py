@@ -1,4 +1,4 @@
-"""Tests for the per-minute dispatcher (SELECT FOR UPDATE SKIP LOCKED, concurrency)."""
+"""Tests for the per-minute dispatcher (SELECT FOR UPDATE SKIP LOCKED, concurrency, stale queued rescue)."""
 
 import asyncio
 import uuid
@@ -59,6 +59,7 @@ async def test_two_concurrent_dispatchers_never_double_send(
                 id=uuid.uuid4(),
                 reminder_id=reminder.id,
                 user_id=sample_user.id,
+                period=(date(2026, 4, 1) + timedelta(days=i)).strftime("%Y-%m"),
                 due_date=date(2026, 4, 1) + timedelta(days=i),
                 due_at=now - timedelta(minutes=5),
                 scheduled_at=now - timedelta(minutes=5),
@@ -68,11 +69,11 @@ async def test_two_concurrent_dispatchers_never_double_send(
             )
             for i in range(total_due)
         ]
-        # Plus one future occurrence and one already-paid occurrence that must NOT be claimed
         future_occ = ReminderOccurrence(
             id=uuid.uuid4(),
             reminder_id=reminder.id,
             user_id=sample_user.id,
+            period="2026-05",
             due_date=date(2026, 5, 1),
             due_at=now + timedelta(hours=1),
             scheduled_at=now + timedelta(hours=1),
@@ -84,6 +85,7 @@ async def test_two_concurrent_dispatchers_never_double_send(
             id=uuid.uuid4(),
             reminder_id=reminder.id,
             user_id=sample_user.id,
+            period="2026-03",
             due_date=date(2026, 3, 1),
             due_at=now - timedelta(days=30),
             scheduled_at=now - timedelta(days=30),
@@ -107,7 +109,6 @@ async def test_two_concurrent_dispatchers_never_double_send(
                 batch_size=15,
             )
 
-    # Run two rounds concurrently to drain all 24 items across 2 competing workers
     r1_a, r1_b = await asyncio.gather(
         run_worker(worker1_enqueued),
         run_worker(worker2_enqueued),
@@ -134,3 +135,50 @@ async def test_two_concurrent_dispatchers_never_double_send(
         )
         assert len(queued_rows) == total_due
         assert {row.id for row in queued_rows} == set(all_enqueued)
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_rescues_stale_queued_occurrences(
+    db_session: AsyncSession,
+    sample_user: User,
+) -> None:
+    now = datetime(2026, 4, 10, 12, 0, tzinfo=timezone.utc)
+    reminder = Reminder(
+        user_id=sample_user.id,
+        title="Crash Recovery Bill",
+        amount=Decimal("50.00"),
+        currency="USD",
+        cadence=ReminderCadence.MONTHLY.value,
+        due_day=10,
+        due_time=time(9, 0),
+        timezone="UTC",
+        channels=["push"],
+        start_date=date(2026, 1, 1),
+    )
+    db_session.add(reminder)
+    await db_session.flush()
+
+    stale_occ = ReminderOccurrence(
+        reminder_id=reminder.id,
+        user_id=sample_user.id,
+        period="2026-04",
+        due_date=date(2026, 4, 10),
+        due_at=now - timedelta(hours=1),
+        scheduled_at=now - timedelta(hours=1),
+        amount=Decimal("50.00"),
+        currency="USD",
+        status=OccurrenceStatus.QUEUED.value,
+        queued_at=now - timedelta(minutes=10),  # stuck > 5m
+    )
+    db_session.add(stale_occ)
+    await db_session.commit()
+
+    enqueued: list[uuid.UUID] = []
+    res = await dispatch_due_occurrences(
+        db_session,
+        enqueue_fn=enqueued.append,
+        reference_utc=now,
+        stale_minutes=5,
+    )
+    assert res.rescued_count == 1
+    assert enqueued == [stale_occ.id]

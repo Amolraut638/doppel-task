@@ -16,6 +16,7 @@ from sqlalchemy import (
     String,
     Text,
     Time,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import Uuid
@@ -37,6 +38,12 @@ class ReminderCadence(StrEnum):
     ONE_TIME = "one_time"
 
 
+class ReminderCategory(StrEnum):
+    SALARY = "SALARY"
+    BILL = "BILL"
+    OTHER = "OTHER"
+
+
 class Reminder(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "reminders"
     __table_args__ = (
@@ -49,6 +56,15 @@ class Reminder(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         CheckConstraint("version >= 1", name="ck_reminders_version_positive"),
         Index("ix_reminders_user_active", "user_id", "deleted_at", "created_at", "id"),
         Index("ix_reminders_generator", "deleted_at", "is_paused", "start_date", "end_date"),
+        Index(
+            "uq_reminders_user_title_category_active",
+            "user_id",
+            "title",
+            "category",
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+            sqlite_where=text("deleted_at IS NULL"),
+        ),
     )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -58,6 +74,11 @@ class Reminder(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
     title: Mapped[str] = mapped_column(String(200), nullable=False)
+    category: Mapped[str] = mapped_column(
+        String(20),
+        default=ReminderCategory.BILL.value,
+        nullable=False,
+    )
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     payee: Mapped[str | None] = mapped_column(String(150), nullable=True)
     amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
@@ -70,6 +91,7 @@ class Reminder(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     due_day: Mapped[int] = mapped_column(Integer, nullable=False)
     due_time: Mapped[time] = mapped_column(Time, default=time(9, 0), nullable=False)
     remind_days_before: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    escalate: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     timezone: Mapped[str] = mapped_column(String(64), default="UTC", nullable=False)
     channels: Mapped[list[str]] = mapped_column(
         JSONType,

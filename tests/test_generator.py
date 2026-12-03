@@ -1,5 +1,6 @@
-"""Tests for the daily occurrence generator (Feb, day 31 clamping, DST/timezone, idempotency)."""
+"""Tests for the daily occurrence generator (Feb, day 31 clamping, DST/timezone, burst jitter, idempotency)."""
 
+import uuid
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import Reminder, ReminderCadence, ReminderOccurrence, User
 from app.services.generator_service import (
     clamp_day_to_month,
+    compute_burst_jitter_minutes,
     generate_occurrences,
     resolve_local_datetime_to_utc,
 )
@@ -18,26 +20,30 @@ from app.services.generator_service import (
 
 def test_clamp_day_31_across_months() -> None:
     assert clamp_day_to_month(2025, 1, 31) == date(2025, 1, 31)
-    # Non-leap February -> clamps 31 to Feb 28
     assert clamp_day_to_month(2025, 2, 31) == date(2025, 2, 28)
-    # Leap February -> clamps 31 to Feb 29
     assert clamp_day_to_month(2024, 2, 31) == date(2024, 2, 29)
     assert clamp_day_to_month(2028, 2, 31) == date(2028, 2, 29)
-    # 30-day month -> clamps 31 to 30
     assert clamp_day_to_month(2025, 4, 31) == date(2025, 4, 30)
 
 
+def test_burst_smoothing_jitter_on_first_to_fifth() -> None:
+    jitters = [
+        compute_burst_jitter_minutes(uuid.uuid4(), date(2026, 3, day), max_jitter_minutes=30)
+        for day in range(1, 6)
+        for _ in range(10)
+    ]
+    assert all(0 <= j <= 30 for j in jitters)
+    assert len(set(jitters)) > 1
+    assert compute_burst_jitter_minutes(uuid.uuid4(), date(2026, 3, 6), max_jitter_minutes=30) == 0
+
+
 def test_dst_spring_forward_and_fall_back_resolution() -> None:
-    # 2026-03-08 02:30 does not exist in America/New_York (jumps 02:00 EST -> 03:00 EDT).
-    # Must resolve forward to 03:30 EDT = 07:30 UTC (never backward to 01:30 EST).
     spring_utc = resolve_local_datetime_to_utc(
         date(2026, 3, 8), time(2, 30), "America/New_York"
     )
     assert spring_utc == datetime(2026, 3, 8, 7, 30, tzinfo=timezone.utc)
     assert spring_utc.astimezone(ZoneInfo("America/New_York")).hour == 3
 
-    # 2026-11-01 01:30 occurs twice in America/New_York (EDT -04:00 then EST -05:00).
-    # Must deterministically pick fold=0 (first occurrence: EDT -04:00 = 05:30 UTC).
     fall_utc = resolve_local_datetime_to_utc(
         date(2026, 11, 1), time(1, 30), "America/New_York"
     )
@@ -65,7 +71,6 @@ async def test_generator_clamps_day_31_in_non_leap_and_leap_february(
     db_session.add(reminder)
     await db_session.commit()
 
-    # Non-leap year: Jan 25, 2025 + 35 days = Mar 1, 2025 -> captures Jan 31 & Feb 28
     res_non_leap = await generate_occurrences(
         db_session,
         reference_utc=datetime(2025, 1, 25, 0, 5, tzinfo=timezone.utc),
@@ -73,7 +78,6 @@ async def test_generator_clamps_day_31_in_non_leap_and_leap_february(
     )
     assert res_non_leap.created_occurrences == 2
 
-    # Leap year: Jan 26, 2024 + 35 days = Mar 1, 2024 -> captures Jan 31 & Feb 29
     res_leap = await generate_occurrences(
         db_session,
         reference_utc=datetime(2024, 1, 26, 0, 5, tzinfo=timezone.utc),
@@ -124,7 +128,7 @@ async def test_generator_is_idempotent_on_reruns(
     first_run = await generate_occurrences(db_session, reference_utc=ref, horizon_days=35)
     second_run = await generate_occurrences(db_session, reference_utc=ref, horizon_days=35)
 
-    assert first_run.created_occurrences == 6  # Jan 1, 8, 15, 22, 29, Feb 5
+    assert first_run.created_occurrences == 6
     assert second_run.created_occurrences == 0
 
 
@@ -176,20 +180,20 @@ async def test_generator_timezone_and_dst_transition_across_35_days(
     db_session.add_all([ny_reminder, ist_reminder, paused_reminder])
     await db_session.commit()
 
-    # Reference: 2026-03-01 00:05 UTC -> covers Mar 8 (spring-forward in NY) & Mar 10 (IST)
     res = await generate_occurrences(
         db_session,
         reference_utc=datetime(2026, 3, 1, 0, 5, tzinfo=timezone.utc),
         horizon_days=35,
+        apply_burst_jitter=False,
     )
-    assert res.created_occurrences == 2  # paused_reminder excluded
+    assert res.created_occurrences == 2
 
     ny_occ = await db_session.scalar(
         select(ReminderOccurrence).where(ReminderOccurrence.reminder_id == ny_reminder.id)
     )
     assert ny_occ is not None
     assert ny_occ.due_date == date(2026, 3, 8)
-    # SQLite returns naive datetimes; normalize tzinfo for comparison
+    assert ny_occ.period == "2026-03"
     ny_sched = (
         ny_occ.scheduled_at.replace(tzinfo=timezone.utc)
         if ny_occ.scheduled_at.tzinfo is None
@@ -207,5 +211,4 @@ async def test_generator_timezone_and_dst_transition_across_35_days(
         if ist_occ.scheduled_at.tzinfo is None
         else ist_occ.scheduled_at
     )
-    # 1 day before Mar 10 at 09:00 IST (+05:30) = Mar 9 03:30 UTC
     assert ist_sched == datetime(2026, 3, 9, 3, 30, tzinfo=timezone.utc)

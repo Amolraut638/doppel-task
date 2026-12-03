@@ -1,4 +1,5 @@
 import calendar
+import hashlib
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -12,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.models.base import utc_now
-from app.models.occurrence import OccurrenceStatus, ReminderOccurrence
+from app.models.occurrence import EscalationStage, OccurrenceStatus, ReminderOccurrence
 from app.models.reminder import Reminder, ReminderCadence
 
 
@@ -28,6 +29,21 @@ def clamp_day_to_month(year: int, month: int, due_day: int) -> date:
     """Clamp due_day (e.g. 31) to the last calendar day of (year, month)."""
     last_day = calendar.monthrange(year, month)[1]
     return date(year, month, min(due_day, last_day))
+
+
+def compute_burst_jitter_minutes(
+    reminder_id: uuid.UUID,
+    due_date: date,
+    max_jitter_minutes: int = 30,
+) -> int:
+    """
+    Smooth 1st-5th of month notification bursts by spreading scheduled_at across
+    [0, max_jitter_minutes] deterministically per (reminder_id, due_date).
+    """
+    if max_jitter_minutes <= 0 or due_date.day > 5:
+        return 0
+    digest = hashlib.sha256(f"{reminder_id}:{due_date.isoformat()}".encode()).hexdigest()
+    return int(digest[:8], 16) % (max_jitter_minutes + 1)
 
 
 def resolve_local_datetime_to_utc(
@@ -50,8 +66,6 @@ def resolve_local_datetime_to_utc(
     roundtrip = utc_dt.astimezone(tz)
 
     if roundtrip.replace(tzinfo=None) != naive:
-        # Non-existent local wall time during DST spring-forward; roundtrip already
-        # represents the shifted post-transition local wall time.
         return utc_dt
 
     return utc_dt
@@ -128,11 +142,14 @@ async def generate_occurrences(
     *,
     reference_utc: datetime | None = None,
     horizon_days: int | None = None,
+    reminder_ids: list[uuid.UUID] | None = None,
+    apply_burst_jitter: bool = True,
 ) -> GeneratorResult:
     """
-    Generate occurrences for all active reminders for the next `horizon_days` (default 35).
+    Generate occurrences for active reminders for the next `horizon_days` (default 35).
 
     Idempotent via database unique constraint (reminder_id, due_date) + ON CONFLICT DO NOTHING.
+    Applies 0-30 min burst-smoothing jitter for due dates on the 1st-5th of the month.
     """
     settings = get_settings()
     now_utc = reference_utc or utc_now()
@@ -151,6 +168,16 @@ async def generate_occurrences(
         Reminder.start_date <= global_max_date,
         or_(Reminder.end_date.is_(None), Reminder.end_date >= global_min_date),
     )
+    if reminder_ids is not None:
+        if not reminder_ids:
+            return GeneratorResult(
+                scanned_reminders=0,
+                created_occurrences=0,
+                window_start=now_utc.date(),
+                window_end=(now_utc + timedelta(days=horizon)).date(),
+            )
+        stmt = stmt.where(Reminder.id.in_(reminder_ids))
+
     reminders = list((await db.scalars(stmt)).all())
 
     rows_to_insert: list[dict] = []
@@ -159,7 +186,6 @@ async def generate_occurrences(
         local_today = now_utc.astimezone(tz).date()
         window_start = local_today
         window_end = local_today + timedelta(days=horizon)
-        # Also include due dates whose lead-time notification falls inside the 35-day horizon
         due_search_end = window_end + timedelta(days=reminder.remind_days_before)
 
         due_dates = compute_due_dates_in_window(reminder, window_start, due_search_end)
@@ -167,23 +193,49 @@ async def generate_occurrences(
             notify_local_date = d_date - timedelta(days=reminder.remind_days_before)
             if d_date > window_end and notify_local_date > window_end:
                 continue
-            due_at_utc = resolve_local_datetime_to_utc(
-                d_date, reminder.due_time, reminder.timezone
+
+            jitter_mins = (
+                compute_burst_jitter_minutes(
+                    reminder.id,
+                    d_date,
+                    max_jitter_minutes=settings.burst_jitter_max_minutes,
+                )
+                if apply_burst_jitter
+                else 0
             )
-            scheduled_at_utc = resolve_local_datetime_to_utc(
-                notify_local_date, reminder.due_time, reminder.timezone
+            jitter_delta = timedelta(minutes=jitter_mins)
+
+            due_at_utc = (
+                resolve_local_datetime_to_utc(d_date, reminder.due_time, reminder.timezone)
+                + jitter_delta
             )
+            scheduled_at_utc = (
+                resolve_local_datetime_to_utc(
+                    notify_local_date, reminder.due_time, reminder.timezone
+                )
+                + jitter_delta
+            )
+            initial_stage = (
+                EscalationStage.LEAD.value
+                if reminder.remind_days_before > 0
+                else EscalationStage.DUE_DAY.value
+            )
+
             rows_to_insert.append(
                 {
                     "id": uuid.uuid4(),
                     "reminder_id": reminder.id,
                     "user_id": reminder.user_id,
+                    "period": d_date.strftime("%Y-%m"),
                     "due_date": d_date,
                     "due_at": due_at_utc,
                     "scheduled_at": scheduled_at_utc,
                     "amount": reminder.amount,
                     "currency": reminder.currency,
                     "status": OccurrenceStatus.PENDING.value,
+                    "escalation_stage": initial_stage,
+                    "overdue_nudges_sent": 0,
+                    "snooze_count": 0,
                     "attempt_count": 0,
                     "created_at": now_utc,
                     "updated_at": now_utc,
@@ -193,35 +245,23 @@ async def generate_occurrences(
     created_count = 0
     if rows_to_insert:
         dialect_name = db.bind.dialect.name if db.bind is not None else "postgresql"
-        if dialect_name == "sqlite":
-            insert_stmt = sqlite_insert(ReminderOccurrence).values(rows_to_insert)
-            insert_stmt = insert_stmt.on_conflict_do_nothing(
-                index_elements=["reminder_id", "due_date"]
-            )
-        else:
-            insert_stmt = pg_insert(ReminderOccurrence).values(rows_to_insert)
-            insert_stmt = insert_stmt.on_conflict_do_nothing(
-                constraint="uq_occurrence_reminder_due_date"
-            )
-
-        # Process in chunks to avoid parameter limits on large datasets
         chunk_size = 500
-        if len(rows_to_insert) <= chunk_size:
-            result = await db.execute(insert_stmt)
-            created_count = result.rowcount or 0
-        else:
-            for idx in range(0, len(rows_to_insert), chunk_size):
-                chunk = rows_to_insert[idx : idx + chunk_size]
-                if dialect_name == "sqlite":
-                    chunk_stmt = sqlite_insert(ReminderOccurrence).values(chunk).on_conflict_do_nothing(
-                        index_elements=["reminder_id", "due_date"]
-                    )
-                else:
-                    chunk_stmt = pg_insert(ReminderOccurrence).values(chunk).on_conflict_do_nothing(
-                        constraint="uq_occurrence_reminder_due_date"
-                    )
-                res = await db.execute(chunk_stmt)
-                created_count += res.rowcount or 0
+        for idx in range(0, len(rows_to_insert), chunk_size):
+            chunk = rows_to_insert[idx : idx + chunk_size]
+            if dialect_name == "sqlite":
+                chunk_stmt = (
+                    sqlite_insert(ReminderOccurrence)
+                    .values(chunk)
+                    .on_conflict_do_nothing(index_elements=["reminder_id", "due_date"])
+                )
+            else:
+                chunk_stmt = (
+                    pg_insert(ReminderOccurrence)
+                    .values(chunk)
+                    .on_conflict_do_nothing(constraint="uq_occurrence_reminder_due_date")
+                )
+            res = await db.execute(chunk_stmt)
+            created_count += res.rowcount or 0
 
         await db.commit()
 

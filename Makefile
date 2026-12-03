@@ -1,4 +1,4 @@
-.PHONY: help up down build logs migrate makemigration seed test lint shell
+.PHONY: help up down build logs migrate makemigration seed demo test lint shell
 
 PYTHON ?= python
 DOCKER_COMPOSE ?= docker compose
@@ -12,6 +12,7 @@ help:
 	@echo "  migrate        Run Alembic migrations (upgrade head)"
 	@echo "  makemigration  Create a new Alembic revision (usage: make makemigration msg='...')"
 	@echo "  seed           Run idempotent database seed script"
+	@echo "  demo           Run end-to-end local pipeline demo (SQLite + fakeredis)"
 	@echo "  test           Run pytest suite"
 	@echo "  lint           Run ruff linter"
 	@echo "  shell          Open bash shell in api container"
@@ -36,6 +37,9 @@ makemigration:
 
 seed:
 	$(DOCKER_COMPOSE) exec api python -m scripts.seed
+
+demo:
+	$(PYTHON) -m scripts.demo
 
 test:
 	$(PYTHON) -m pytest -v

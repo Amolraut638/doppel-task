@@ -26,6 +26,7 @@ router = APIRouter(prefix="/occurrences", tags=["Occurrences"])
 async def list_occurrences(
     status_filter: OccurrenceStatus | None = Query(default=None, alias="status"),
     reminder_id: uuid.UUID | None = Query(default=None),
+    month: str | None = Query(default=None, description="Filter by billing period YYYY-MM"),
     due_from: date | None = Query(default=None),
     due_to: date | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
@@ -38,6 +39,7 @@ async def list_occurrences(
         user_id,
         status=status_filter,
         reminder_id=reminder_id,
+        month=month,
         due_from=due_from,
         due_to=due_to,
         limit=limit,
